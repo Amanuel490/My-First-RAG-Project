@@ -1,0 +1,21 @@
+# Environment & secrets
+.env
+*.pem
+*.key
+
+# Virtual environments & caches
+.venv/
+venv/
+pycache/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Local runtime state, vector DB, chat history & user uploads
+qdrant_db/
+history/
+data/*
+!data/.gitkeep
+.idea/
+
+.idea/
