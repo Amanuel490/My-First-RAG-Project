@@ -1,5 +1,7 @@
+import json
 import logging
 import os
+import random
 import re
 import threading
 from pathlib import Path
@@ -8,6 +10,7 @@ import qdrant_client
 from qdrant_client import models
 from dotenv import load_dotenv
 from llama_index.core import (
+    Document,
     PromptTemplate,
     Settings,
     SimpleDirectoryReader,
@@ -15,10 +18,16 @@ from llama_index.core import (
     VectorStoreIndex,
 )
 from llama_index.core.node_parser import SentenceSplitter
+from llama_index.core.vector_stores import MetadataFilter, MetadataFilters
 from llama_index.core.response_synthesizers import ResponseMode, get_response_synthesizer
 from llama_index.embeddings.google_genai import GoogleGenAIEmbedding
 from llama_index.llms.google_genai import GoogleGenAI
 from llama_index.vector_stores.qdrant import QdrantVectorStore
+
+if __package__:  # imported as part of the src package (uvicorn / api.py)
+    from . import ocr
+else:  # run directly: python src/rag.py
+    import ocr
 
 load_dotenv()
 log = logging.getLogger("astu.rag")
@@ -37,7 +46,7 @@ TOP_K = int(os.getenv("TOP_K", "5"))
 MIN_SCORE = float(os.getenv("MIN_SCORE", "0.55"))
 MAX_QUESTION_LENGTH = 500
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
-ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md"}
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".png", ".jpg", ".jpeg"}
 
 NOT_FOUND = "I cannot find that information in the provided ASTU study materials."
 
@@ -110,13 +119,36 @@ def _has_documents() -> bool:
         return False
 
 
+def _load_documents(path: Path) -> list[Document]:
+    """Read a file; scanned PDF pages and images are OCR'd with Gemini vision."""
+    ext = path.suffix.lower()
+    if ext in ocr.IMAGE_MIME:
+        text = ocr.ocr_image(path.read_bytes(), ext)
+        return [Document(text=text, metadata={"file_name": path.name, "page_label": "1"})]
+
+    docs = SimpleDirectoryReader(input_files=[str(path)]).load_data()
+    if ext == ".pdf":
+        try:
+            # The PDF reader yields one document per page, in order.
+            if len(docs) == ocr.pdf_page_count(path):
+                blank = [i for i, d in enumerate(docs) if len((d.text or "").strip()) < ocr.MIN_PAGE_CHARS]
+                if blank:
+                    log.info("Running OCR on %d page(s) of %s", len(blank), path.name)
+                    for i, text in ocr.ocr_pdf_pages(path, blank).items():
+                        docs[i].text = text
+        except Exception:
+            log.exception("OCR failed for %s", path.name)
+    return docs
+
+
 def _index_files(paths: list[Path]) -> tuple[int, int]:
-    """Parse, chunk and embed files. Returns (pages_or_sections, chunks)."""
-    documents = SimpleDirectoryReader(input_files=[str(p) for p in paths]).load_data()
+    """Parse (with OCR when needed), chunk and embed files. Returns (pages, chunks)."""
+    documents = [d for p in paths for d in _load_documents(p)]
     documents = [d for d in documents if d.text and d.text.strip()]
     if not documents:
         raise ValueError(
-            "No readable text found. Scanned PDFs need OCR before they can be indexed."
+            "No readable text found, even after OCR. Check that the scan is legible "
+            "and that your API key is valid."
         )
     nodes = Settings.node_parser.get_nodes_from_documents(documents)
     index.insert_nodes(nodes)
@@ -138,6 +170,77 @@ def bootstrap_index() -> None:
             _index_files([path])
         except Exception:
             log.exception("Skipped %s", path.name)
+
+
+def _node_text(payload: dict) -> str:
+    content = payload.get("_node_content")
+    if content:
+        try:
+            return json.loads(content).get("text", "")
+        except (ValueError, AttributeError):
+            pass
+    return payload.get("text", "")
+
+
+# --------------------------------------------------------------------------- #
+# Library + study-material access (used by study.py and the API)
+# --------------------------------------------------------------------------- #
+def list_documents() -> list[dict]:
+    if not client.collection_exists(COLLECTION):
+        return []
+    counts: dict[str, int] = {}
+    offset = None
+    while True:
+        points, offset = client.scroll(
+            COLLECTION, limit=256, offset=offset, with_payload=["file_name"], with_vectors=False
+        )
+        for p in points:
+            name = (p.payload or {}).get("file_name")
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+        if offset is None:
+            break
+    docs = []
+    for name, chunks in sorted(counts.items()):
+        path = DATA_DIR / name
+        docs.append({"file": name, "chunks": chunks, "size": path.stat().st_size if path.exists() else 0})
+    return docs
+
+
+def sample_chunks(topic: str | None = None, file_name: str | None = None, limit: int = 12) -> list[str]:
+    """Chunks about `topic` (semantic search) or a random sample when no topic is given."""
+    if not _has_documents():
+        raise ValueError("No study materials are indexed yet.")
+    file_name = _safe_filename(file_name) if file_name else None
+
+    if topic and topic.strip():
+        filters = None
+        if file_name:
+            filters = MetadataFilters(filters=[MetadataFilter(key="file_name", value=file_name)])
+        retriever = index.as_retriever(similarity_top_k=limit, filters=filters)
+        nodes = [n for n in retriever.retrieve(topic.strip()) if (n.score or 0.0) >= MIN_SCORE]
+        if not nodes:
+            raise ValueError("I couldn't find that topic in the study materials. Try different wording.")
+        return [n.text for n in nodes]
+
+    flt = None
+    if file_name:
+        flt = models.Filter(
+            must=[models.FieldCondition(key="file_name", match=models.MatchValue(value=file_name))]
+        )
+    texts: list[str] = []
+    offset = None
+    while len(texts) < 2000:
+        points, offset = client.scroll(
+            COLLECTION, scroll_filter=flt, limit=256, offset=offset, with_payload=True, with_vectors=False
+        )
+        texts.extend(t for t in (_node_text(p.payload or {}) for p in points) if t.strip())
+        if offset is None:
+            break
+    if not texts:
+        raise ValueError("No text found for that selection.")
+    random.shuffle(texts)
+    return texts[:limit]
 
 
 bootstrap_index()

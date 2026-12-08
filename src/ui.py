@@ -12,9 +12,10 @@ import streamlit as st
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
 HISTORY_DIR = Path(os.getenv("HISTORY_DIR", "./history"))
 MAX_QUESTION_LENGTH = 500
-ALLOWED_TYPES = ["pdf", "docx", "txt", "md"]
+ALLOWED_TYPES = ["pdf", "docx", "txt", "md", "png", "jpg", "jpeg"]
 MAX_CHATS = 50
 MAX_SAVED_MESSAGES = 200
+VIEWS = ["Chat", "Quiz"]
 ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 SUGGESTIONS = [
@@ -223,6 +224,14 @@ st.markdown(
 
     button:focus-visible, textarea:focus-visible {outline:2px solid var(--accent) !important; outline-offset:2px;}
     @media (prefers-reduced-motion: reduce) {* {transition:none !important;}}
+
+    /* ---------- Study views ---------- */
+    .st-key-nav {margin-bottom:1rem;}
+    .qres {background:var(--surface); border:1px solid var(--line); border-left:4px solid var(--line);
+        border-radius:10px; padding:.8rem 1rem; margin-bottom:.7rem; color:var(--ink); line-height:1.6;}
+    .qres.ok {border-left-color:#2e9e5b;}
+    .qres.bad {border-left-color:#d64545;}
+    .qexp {color:var(--muted); font-size:.88rem; margin-top:.4rem;}
     </style>
     """,
     unsafe_allow_html=True,
@@ -284,9 +293,6 @@ def delete_chat(uid: str, cid: str) -> None:
         (_user_dir(uid) / f"{cid}.json").unlink(missing_ok=True)
 
 
-# --------------------------------------------------------------------------- #
-# API helpers
-# --------------------------------------------------------------------------- #
 def _detail(resp: requests.Response, fallback: str) -> str:
     try:
         detail = resp.json().get("detail")
@@ -297,12 +303,15 @@ def _detail(resp: requests.Response, fallback: str) -> str:
     return f"{fallback} ({resp.status_code})."
 
 
-def api_ask(question: str):
+# --------------------------------------------------------------------------- #
+# API helpers
+# --------------------------------------------------------------------------- #
+def _call(method: str, path: str, timeout: int = 90, **kw):
     try:
-        r = requests.post(f"{API_URL}/ask", json={"question": question}, timeout=90)
+        r = requests.request(method, f"{API_URL}{path}", timeout=timeout, **kw)
         if r.status_code >= 400:
             return None, _detail(r, "Request failed")
-        return r.json(), None
+        return r, None
     except requests.exceptions.ConnectionError:
         return None, "Can't reach the study service. Start it with `uvicorn api:app --port 8000`."
     except requests.exceptions.Timeout:
@@ -311,18 +320,28 @@ def api_ask(question: str):
         return None, f"Unexpected error: {e}"
 
 
-def api_upload(file):
+def api_json(method: str, path: str, timeout: int = 90, **kw):
+    r, err = _call(method, path, timeout, **kw)
+    if err:
+        return None, err
     try:
-        r = requests.post(f"{API_URL}/upload", files={"file": (file.name, file.getvalue())}, timeout=300)
-        if r.status_code >= 400:
-            return None, _detail(r, "Upload failed")
         return r.json(), None
-    except requests.exceptions.ConnectionError:
-        return None, "Can't reach the study service."
-    except requests.exceptions.Timeout:
-        return None, "Indexing took too long. Try a smaller file."
-    except Exception as e:
-        return None, f"Unexpected error: {e}"
+    except ValueError:
+        return None, "Unexpected response from the study service."
+
+
+def api_ask(question: str):
+    return api_json("POST", "/ask", json={"question": question})
+
+
+def api_upload(file):
+    # Scanned files are read with OCR, which can take a while.
+    return api_json("POST", "/upload", timeout=900, files={"file": (file.name, file.getvalue())})
+
+
+def api_documents():
+    data, err = api_json("GET", "/documents")
+    return (data["documents"] if data else []), err
 
 
 # --------------------------------------------------------------------------- #
@@ -370,62 +389,66 @@ uid = st.session_state.uid
 
 st.session_state.setdefault("messages", [])
 st.session_state.setdefault("chat_id", None)
+st.session_state.setdefault("view", "Chat")
+st.session_state.setdefault("quiz_n", 0)
 pending = st.session_state.pop("pending", None)
 
 
-def start_new_chat():
+def reset_chat():
     st.session_state.messages = []
     st.session_state.chat_id = None
 
 
+def start_new_chat():  # button callback
+    reset_chat()
+    st.session_state.view = "Chat"
+
+
+def open_chat(cid: str):  # button callback
+    saved = load_chat(uid, cid)
+    if saved:
+        st.session_state.messages = saved.get("messages", [])
+        st.session_state.chat_id = cid
+        st.session_state.view = "Chat"
+
+
 # --------------------------------------------------------------------------- #
-# Main area
+# Views
 # --------------------------------------------------------------------------- #
-st.markdown(
-    """
-    <div class="hero">
-        <h1 class="hero-title">ASTU Study Companion</h1>
-        <p class="hero-sub">Ask about your lecture notes and textbooks, or attach new files to add them.
-        Every answer comes only from your course materials and shows the pages it used.</p>
-        <span class="hero-badge">Grounded in your documents</span>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+def chat_view():
+    submitted = st.chat_input(
+        "Ask a question, or attach a file",
+        accept_file="multiple",
+        file_type=ALLOWED_TYPES,
+        max_chars=MAX_QUESTION_LENGTH,
+    )
+    text, files = "", []
+    if submitted:
+        text = (submitted.text or "").strip()
+        files = list(submitted.files or [])
+    elif pending:
+        text = pending
+    has_input = bool(text or files)
 
-submitted = st.chat_input(
-    "Ask a question, or attach a file",
-    accept_file="multiple",
-    file_type=ALLOWED_TYPES,
-    max_chars=MAX_QUESTION_LENGTH,
-)
-text, files = "", []
-if submitted:
-    text = (submitted.text or "").strip()
-    files = list(submitted.files or [])
-elif pending:
-    text = pending
-has_input = bool(text or files)
+    if st.session_state.messages:
+        with st.container(key="toolbar"):
+            st.button("New chat", icon=":material/add:", key="toolbar_new", on_click=start_new_chat)
+    elif not has_input:
+        st.markdown('<p class="starter-title">Try one of these</p>', unsafe_allow_html=True)
+        with st.container(key="starters"):
+            cols = st.columns(2)
+            for i, (icon, label) in enumerate(SUGGESTIONS):
+                if cols[i % 2].button(label, icon=f":material/{icon}:", key=f"starter_{i}", use_container_width=True):
+                    st.session_state.pending = label
+                    st.rerun()
+        st.caption("Tip: attach PDF, Word, text or Markdown files, or photos and scans (PNG/JPG). Scanned pages are read automatically.")
 
-if st.session_state.messages:
-    with st.container(key="toolbar"):
-        if st.button("New chat", icon=":material/add:", key="toolbar_new"):
-            start_new_chat()
-            st.rerun()
-elif not has_input:
-    st.markdown('<p class="starter-title">Try one of these</p>', unsafe_allow_html=True)
-    with st.container(key="starters"):
-        cols = st.columns(2)
-        for i, (icon, label) in enumerate(SUGGESTIONS):
-            if cols[i % 2].button(label, icon=f":material/{icon}:", key=f"starter_{i}", use_container_width=True):
-                st.session_state.pending = label
-                st.rerun()
-    st.caption("Tip: use the attachment button in the message box to add PDF, Word, text or Markdown files.")
+    for msg in st.session_state.messages:
+        render_message(msg)
 
-for msg in st.session_state.messages:
-    render_message(msg)
+    if not has_input:
+        return
 
-if has_input:
     content = text
     if files:
         names = ", ".join(f"`{f.name}`" for f in files)
@@ -436,7 +459,7 @@ if has_input:
 
     if files:
         lines, failed = [], 0
-        with st.spinner("Adding your files to the study materials..."):
+        with st.spinner("Adding your files (scanned pages are read with OCR, which can take a minute)..."):
             for f in files:
                 data, err = api_upload(f)
                 if err:
@@ -460,7 +483,6 @@ if has_input:
         st.session_state.messages.append(reply)
         render_message(reply)
 
-    # Save the conversation so it can be reopened later
     try:
         if not st.session_state.chat_id:
             st.session_state.chat_id = uuid.uuid4().hex
@@ -468,15 +490,115 @@ if has_input:
     except OSError:
         st.toast("Could not save this chat to history.")
 
+
+def quiz_view():
+    docs, err = api_documents()
+    if err:
+        st.error(err)
+        return
+    names = [d["file"] for d in docs]
+    if not names:
+        st.markdown("Add study materials first by attaching a file in **Chat**, then come back to be quizzed.")
+        return
+
+    quiz, qid = st.session_state.get("quiz"), st.session_state.quiz_n
+    if quiz is None:
+        st.markdown("Practise with multiple-choice questions written from your own materials.")
+        with st.form("quiz_setup"):
+            topic = st.text_input(
+                "Topic (optional)", max_chars=200,
+                placeholder="e.g. normalization, Newton's laws. Leave empty for a mix.",
+            )
+            scope = st.selectbox("Material", ["All materials"] + names)
+            c1, c2 = st.columns(2)
+            n = c1.slider("Questions", 3, 10, 5)
+            level = c2.selectbox("Difficulty", ["Easy", "Medium", "Hard"], index=1)
+            go = st.form_submit_button("Generate quiz", type="primary", icon=":material/quiz:")
+        if go:
+            with st.spinner("Writing your quiz..."):
+                data, err = api_json(
+                    "POST", "/quiz", timeout=120,
+                    json={"topic": topic.strip(), "file": None if scope == "All materials" else scope,
+                          "num_questions": n, "difficulty": level},
+                )
+            if err:
+                st.error(err)
+            else:
+                st.session_state.quiz = {"questions": data["questions"], "submitted": False, "answers": {}}
+                st.session_state.quiz_n += 1
+                st.rerun()
+        return
+
+    qs = quiz["questions"]
+    if not quiz["submitted"]:
+        with st.form("quiz_form"):
+            for i, q in enumerate(qs):
+                st.markdown(f"**{i + 1}. {q['question']}**")
+                st.radio("Answer", q["options"], index=None, key=f"q{qid}_{i}", label_visibility="collapsed")
+            done = st.form_submit_button("Submit answers", type="primary")
+        if done:
+            quiz["answers"] = {i: st.session_state.get(f"q{qid}_{i}") for i in range(len(qs))}
+            quiz["submitted"] = True
+            st.rerun()
+        if st.button("Cancel quiz"):
+            st.session_state.quiz = None
+            st.rerun()
+        return
+
+    score = sum(1 for i, q in enumerate(qs) if quiz["answers"].get(i) == q["options"][q["answer_index"]])
+    st.markdown(f"### Score: {score} / {len(qs)}")
+    st.progress(score / len(qs))
+    for i, q in enumerate(qs):
+        chosen, correct = quiz["answers"].get(i), q["options"][q["answer_index"]]
+        ok = chosen == correct
+        wrong = "" if ok else f"<br>Correct answer: <b>{html.escape(correct)}</b>"
+        st.markdown(
+            f'<div class="qres {"ok" if ok else "bad"}"><b>{i + 1}. {html.escape(q["question"])}</b>'
+            f'<br>Your answer: {html.escape(chosen or "No answer")}{wrong}'
+            f'<div class="qexp">{html.escape(q["explanation"])}</div></div>',
+            unsafe_allow_html=True,
+        )
+    c1, c2 = st.columns(2)
+    if c1.button("Retake this quiz", use_container_width=True):
+        quiz["submitted"], quiz["answers"] = False, {}
+        st.session_state.quiz_n += 1
+        st.rerun()
+    if c2.button("New quiz", type="primary", use_container_width=True):
+        st.session_state.quiz = None
+        st.rerun()
+
+
+# --------------------------------------------------------------------------- #
+# Main area
+# --------------------------------------------------------------------------- #
+st.markdown(
+    """
+    <div class="hero">
+        <h1 class="hero-title">ASTU Study Companion</h1>
+        <p class="hero-sub">Ask about your lecture notes, textbooks and scanned pages, or test yourself with a quiz.
+        Every answer comes only from your course materials and shows the pages it used.</p>
+        <span class="hero-badge">Grounded in your documents</span>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+with st.container(key="nav"):
+    chosen_view = st.segmented_control("Section", VIEWS, key="view", label_visibility="collapsed")
+view = chosen_view or "Chat"
+
+if view == "Chat":
+    chat_view()
+else:
+    quiz_view()
+
 # --------------------------------------------------------------------------- #
 # Sidebar (built last so a chat saved in this run shows up immediately)
 # --------------------------------------------------------------------------- #
 with st.sidebar:
     st.markdown('<div class="brand">ASTU Study Companion</div>', unsafe_allow_html=True)
     with st.container(key="newchat"):
-        if st.button("New chat", icon=":material/add:", use_container_width=True, key="side_new"):
-            start_new_chat()
-            st.rerun()
+        st.button("New chat", icon=":material/add:", use_container_width=True, key="side_new", on_click=start_new_chat)
 
     st.markdown('<div class="side-label">Recent chats</div>', unsafe_allow_html=True)
     chats = list_chats(uid)
@@ -486,18 +608,15 @@ with st.sidebar:
         for c in chats:
             when = time.strftime("%d %b %Y, %H:%M", time.localtime(c["updated"]))
             col_a, col_b = st.columns([6, 1], vertical_alignment="center")
-            if c["id"] == st.session_state.chat_id:
+            if c["id"] == st.session_state.chat_id and view == "Chat":
                 col_a.markdown(f'<div class="chat-active" title="{html.escape(c["title"])}">{html.escape(c["title"])}</div>', unsafe_allow_html=True)
-            elif col_a.button(c["title"], key=f"open_{c['id']}", help=when, use_container_width=True):
-                saved = load_chat(uid, c["id"])
-                if saved:
-                    st.session_state.messages = saved.get("messages", [])
-                    st.session_state.chat_id = c["id"]
-                st.rerun()
+            else:
+                col_a.button(c["title"], key=f"open_{c['id']}", help=when, use_container_width=True,
+                             on_click=open_chat, args=(c["id"],))
             if col_b.button("", icon=":material/delete:", key=f"del_{c['id']}", help="Delete this chat"):
                 delete_chat(uid, c["id"])
                 if c["id"] == st.session_state.chat_id:
-                    start_new_chat()
+                    reset_chat()
                 st.rerun()
 
     st.caption("History is stored on this server and tied to this page's link. Bookmark the link to keep it.")
