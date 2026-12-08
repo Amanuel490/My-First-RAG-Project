@@ -2,6 +2,7 @@ import html
 import json
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -389,38 +390,32 @@ def start_backend() -> bool:
 
     try:
         requests.get(f"{API_URL}/health", timeout=1)
-        return True
+        return True  # a backend is already running (e.g. you started uvicorn yourself)
     except requests.exceptions.RequestException:
         pass
 
-    for k, v in st.secrets.items():
-        if isinstance(v, str):
-            os.environ.setdefault(k, v)
+    # `streamlit run src/ui.py` only puts src/ on the import path, so add the project
+    # root as well; that is what lets `from src import ...` resolve.
+    here = Path(__file__).resolve().parent
+    for p in (here, here.parent):
+        if str(p) not in sys.path:
+            sys.path.insert(0, str(p))
 
     try:
-        from src.api import app
+        from src.api import app  # api.py inside src/
     except ModuleNotFoundError as e:
-        if e.name not in ("src", "src.api") and not (e.name or "").startswith("src."):
+        if e.name not in ("src", "src.api"):
             raise
-        from api import app
+        from api import app  # api.py next to ui.py
 
-    config = uvicorn.Config(
-        app,
-        host="127.0.0.1",
-        port=8000,
-        log_level="info",
-        install_signal_handlers=False,
-    )
-    server = uvicorn.Server(config)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8000, log_level="info"))
     threading.Thread(target=server.run, daemon=True).start()
-
     for _ in range(120):
         try:
             requests.get("http://127.0.0.1:8000/health", timeout=1)
             return True
         except requests.exceptions.RequestException:
             time.sleep(0.5)
-
     raise RuntimeError("the service did not start within 60 seconds")
 
 
