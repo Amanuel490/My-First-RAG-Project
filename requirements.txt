@@ -1,0 +1,15 @@
+streamlit>=1.43
+requests
+fastapi
+uvicorn
+python-multipart
+python-dotenv
+qdrant-client
+llama-index-core
+llama-index-llms-google-genai
+llama-index-embeddings-google-genai
+llama-index-vector-stores-qdrant
+llama-index-readers-file
+google-genai
+pypdf
+docx2txt

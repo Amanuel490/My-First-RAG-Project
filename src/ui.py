@@ -2,6 +2,7 @@ import html
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -376,6 +377,46 @@ def render_message(msg: dict):
         else:
             st.markdown(msg["content"])
             render_sources(msg.get("sources", []))
+
+
+# --------------------------------------------------------------------------- #
+# Built-in backend: on Streamlit Community Cloud there is no separate server, so
+# the FastAPI service is started inside this app. Set API_URL to use an external one.
+# --------------------------------------------------------------------------- #
+@st.cache_resource(show_spinner="Starting the study service...")
+def start_backend() -> bool:
+    import uvicorn
+
+    try:
+        requests.get(f"{API_URL}/health", timeout=1)
+        return True  # a backend is already running (e.g. you started uvicorn yourself)
+    except requests.exceptions.RequestException:
+        pass
+
+    try:
+        from src.api import app  # api.py inside src/
+    except ModuleNotFoundError as e:
+        if e.name not in ("src", "src.api"):
+            raise
+        from api import app  # api.py next to ui.py
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8000, log_level="info"))
+    threading.Thread(target=server.run, daemon=True).start()
+    for _ in range(120):
+        try:
+            requests.get("http://127.0.0.1:8000/health", timeout=1)
+            return True
+        except requests.exceptions.RequestException:
+            time.sleep(0.5)
+    raise RuntimeError("the service did not start within 60 seconds")
+
+
+if "API_URL" not in os.environ:
+    try:
+        start_backend()
+    except Exception as e:
+        st.error(f"Could not start the study service: {e}")
+        st.stop()
 
 
 # --------------------------------------------------------------------------- #
